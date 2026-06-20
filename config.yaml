@@ -1,0 +1,12 @@
+# nood-code-agent default configuration.
+# Every key here can be overridden by a NOOD_<KEY> environment variable (env wins over YAML).
+# Point at a different file with the NOOD_CONFIG_FILE environment variable.
+
+ollama_host: "http://localhost:11434"
+router_model: "qwen3:1.7b"
+coder_model: "qwen2.5-coder:7b"
+embed_model: "nomic-embed-text"
+keep_alive: "5m"
+context_limit: 8192
+request_timeout: 60.0
+log_level: "INFO"
