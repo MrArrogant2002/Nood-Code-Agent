@@ -14,7 +14,9 @@ httpx==0.28.1
 idna==3.18
 iniconfig==2.3.0
 librt==0.11.0
+linkify-it-py==2.1.0
 markdown-it-py==4.2.0
+mdit-py-plugins==0.6.1
 mdurl==0.1.2
 mypy==2.1.0
 mypy_extensions==1.1.0
@@ -22,6 +24,7 @@ packaging==26.2
 pathspec==1.1.1
 platformdirs==4.10.0
 pluggy==1.6.0
+prompt_toolkit==3.0.52
 psutil==7.2.2
 pydantic==2.13.4
 pydantic-settings==2.14.2
@@ -40,4 +43,6 @@ types-psutil==7.2.2.20260518
 types-PyYAML==6.0.12.20260518
 typing-inspection==0.4.2
 typing_extensions==4.15.0
+uc-micro-py==2.0.0
 urllib3==2.7.0
+wcwidth==0.8.1

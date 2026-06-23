@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import sys
 
 import psutil
 from rich.console import Console
@@ -95,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    _ensure_utf8()
     settings = get_settings()
     setup_logging(settings.log_level)
 
@@ -104,7 +107,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.health:
         return asyncio.run(_health(settings))
 
-    parser.print_help()
+    return _launch_tui(settings)
+
+
+def _ensure_utf8() -> None:
+    """Force UTF-8 stdio so banner/box-drawing glyphs render on Windows consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            with contextlib.suppress(ValueError, OSError):
+                reconfigure(encoding="utf-8")
+
+
+def _launch_tui(settings: Settings) -> int:
+    from nood.tui.app import NoodREPL
+
+    client = OllamaClient(settings.ollama_host, timeout=settings.request_timeout)
+    repl = NoodREPL(
+        client=client,
+        model=settings.coder_model,
+        keep_alive=settings.keep_alive,
+        context_limit=settings.context_limit,
+        workspace=settings.workspace_path,
+        own_client=True,
+    )
+    asyncio.run(repl.run())
     return 0
 
 

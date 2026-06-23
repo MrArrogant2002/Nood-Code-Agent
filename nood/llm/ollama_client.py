@@ -7,6 +7,7 @@ All transport failures are surfaced as :class:`OllamaError` / :class:`OllamaConn
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from abc import ABC, abstractmethod
@@ -59,6 +60,27 @@ class AbstractOllamaClient(ABC):
     @abstractmethod
     async def ps(self) -> list[LoadedModel]:
         """Return models currently loaded in memory."""
+
+    @abstractmethod
+    def chat(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        keep_alive: str | None = None,
+        options: dict[str, object] | None = None,
+    ) -> AsyncIterator[str]:
+        """Stream assistant content deltas for a chat completion."""
+
+    @abstractmethod
+    async def embed(
+        self,
+        texts: Sequence[str],
+        *,
+        model: str,
+        keep_alive: str | None = None,
+    ) -> list[list[float]]:
+        """Return one embedding vector per input text."""
 
     @abstractmethod
     async def aclose(self) -> None:
@@ -176,6 +198,7 @@ class FakeOllamaClient(AbstractOllamaClient):
         models: list[ModelInfo] | None = None,
         loaded: list[LoadedModel] | None = None,
         chat_tokens: list[str] | None = None,
+        chat_delay: float = 0.0,
     ) -> None:
         self._models = models or [
             ModelInfo(name="qwen3:1.7b", size=1_400_000_000),
@@ -183,6 +206,7 @@ class FakeOllamaClient(AbstractOllamaClient):
         ]
         self._loaded = loaded or []
         self._chat_tokens = chat_tokens or ["Hello", ", ", "world", "!"]
+        self._chat_delay = chat_delay
 
     async def list_models(self) -> list[ModelInfo]:
         return list(self._models)
@@ -199,6 +223,8 @@ class FakeOllamaClient(AbstractOllamaClient):
         options: dict[str, object] | None = None,
     ) -> AsyncIterator[str]:
         for token in self._chat_tokens:
+            if self._chat_delay:
+                await asyncio.sleep(self._chat_delay)
             yield token
 
     async def embed(

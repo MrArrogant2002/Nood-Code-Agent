@@ -17,6 +17,7 @@ dependencies = [
     "pyyaml>=6.0",
     "rich>=13.7",
     "psutil>=5.9",
+    "prompt_toolkit>=3.0",
 ]
 
 [project.optional-dependencies]
@@ -55,6 +56,10 @@ strict = true
 warn_unused_ignores = true
 warn_redundant_casts = true
 files = ["nood"]
+
+[[tool.mypy.overrides]]
+module = "prompt_toolkit.*"
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
