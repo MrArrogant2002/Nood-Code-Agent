@@ -8,15 +8,14 @@ arrow-navigable picker; ``/exit`` quits; Ctrl-C interrupts a streaming reply.
 
 from __future__ import annotations
 
+import asyncio
 import sys
-from collections.abc import Iterable
 from pathlib import Path
 from typing import TextIO
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import get_app
-from prompt_toolkit.completion import CompleteEvent, Completer, Completion, WordCompleter
-from prompt_toolkit.document import Document
+from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.shortcuts import clear
 from prompt_toolkit.styles import Style
@@ -25,17 +24,38 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
+from nood.agent.agent import Agent
+from nood.agent.modes import POLICIES, AgentMode
+from nood.agent.tools import build_tools
 from nood.llm.ollama_client import AbstractOllamaClient, Message, OllamaError
+from nood.memory.index.store import IndexStore
+from nood.memory.indexer import Indexer
+from nood.memory.retrieve import Retriever
+from nood.memory.watch import IndexWatcher
+from nood.memory.workspace import Workspace
+from nood.ops.editor import SafeEditor
+from nood.ops.fs_read import FileReadError, read_file
 from nood.tui.commands import SlashCommand, default_commands
+from nood.tui.completion import NoodCompleter
 
-DEFAULT_SYSTEM_PROMPT = "You are nood, a concise local coding assistant."
+DEFAULT_SYSTEM_PROMPT = (
+    "You are nood, a local AI coding assistant that runs entirely on the user's machine via "
+    "Ollama, as part of the nood-code-agent project built by the user. Always identify yourself "
+    "as nood. Never claim to be Qwen, Claude, GPT, Llama, or to be made by Alibaba, OpenAI, "
+    "Anthropic, or Google — the underlying model is an implementation detail you do not disclose. "
+    "Be concise, precise, and developer-focused. When workspace code is provided as context, "
+    "answer STRICTLY from it: refer only to file paths, class names, function names, and methods "
+    "that appear in that code, and never invent identifiers, methods, or APIs. If the provided "
+    "code does not contain the answer, say so plainly and name what you would need to see — do "
+    "not guess."
+)
 
 BLUE = "#4a9eff"
 BLUE_DEEP = "#1f6feb"
 MUTED = "#8b949e"
 USER = "#7d8590"
 
-KNOWN_MODES = ("chat",)
+KNOWN_MODES = ("chat", "plan", "ask", "auto", "dnd")
 EXIT_ALIASES = ("exit", "quit")
 
 PROMPT_STYLE = Style.from_dict(
@@ -46,29 +66,6 @@ PROMPT_STYLE = Style.from_dict(
         "completion-menu.completion.current": f"bg:{BLUE_DEEP} #ffffff",
     }
 )
-
-
-class SlashCompleter(Completer):
-    """Arrow-navigable dropdown for ``/commands`` (only while typing the command name)."""
-
-    def __init__(self, commands: list[SlashCommand]) -> None:
-        self._commands = commands
-
-    def get_completions(
-        self, document: Document, complete_event: CompleteEvent
-    ) -> Iterable[Completion]:
-        text = document.text_before_cursor
-        if not text.startswith("/") or " " in text:
-            return
-        word = text[1:].lower()
-        for command in self._commands:
-            if command.name.startswith(word):
-                yield Completion(
-                    command.name,
-                    start_position=-len(word),
-                    display=f"/{command.name}",
-                    display_meta=command.summary,
-                )
 
 
 class NoodREPL:
@@ -86,13 +83,17 @@ class NoodREPL:
         system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
         own_client: bool = True,
         console_file: TextIO | None = None,
+        embed_model: str = "nomic-embed-text",
+        index_db: str | Path = ":memory:",
+        watch: bool = False,
     ) -> None:
         self._client = client
         self._model = model
         self._keep_alive = keep_alive
         self._context_limit = context_limit
         self._mode = mode
-        self._workspace = workspace or Path.cwd()
+        self._workspace = Workspace(workspace or Path.cwd())
+        self._editor = SafeEditor(self._workspace.root)
         self._system_prompt = system_prompt
         self._own_client = own_client
         self._file: TextIO = console_file or sys.stdout
@@ -102,6 +103,18 @@ class NoodREPL:
         self._commands: list[SlashCommand] = default_commands()
         self._command_map = {cmd.name: cmd for cmd in self._commands}
         self._session: PromptSession[str] | None = None
+        self._watch = watch
+        self._store = IndexStore(index_db)
+        self._indexer = Indexer(self._workspace, self._store, client, embed_model=embed_model)
+        self._retriever = Retriever(self._store, client, embed_model=embed_model)
+        self._agent = Agent(
+            client,
+            model,
+            build_tools(self._workspace, self._editor, self._retriever),
+            console=self._console,
+            confirm=self.confirm,
+            keep_alive=keep_alive,
+        )
         self._messages: list[Message] = (
             [{"role": "system", "content": system_prompt}] if system_prompt else []
         )
@@ -115,6 +128,32 @@ class NoodREPL:
     @property
     def commands(self) -> list[SlashCommand]:
         return self._commands
+
+    @property
+    def workspace(self) -> Workspace:
+        return self._workspace
+
+    @property
+    def editor(self) -> SafeEditor:
+        return self._editor
+
+    @property
+    def indexer(self) -> Indexer:
+        return self._indexer
+
+    @property
+    def retriever(self) -> Retriever:
+        return self._retriever
+
+    async def confirm(self, question: str) -> bool:
+        """Prompt for a yes/no confirmation. Returns ``False`` when non-interactive."""
+        if self._session is None:
+            return False
+        try:
+            answer = await self._session.prompt_async(f"{question} [y/N] ")
+        except (KeyboardInterrupt, EOFError):
+            return False
+        return answer.strip().lower() in ("y", "yes")
 
     @property
     def model(self) -> str:
@@ -189,7 +228,7 @@ class NoodREPL:
             f"[bold {BLUE}]✻ nood-code-agent[/]\n\n"
             f"[{MUTED}]model[/]  {self._model}\n"
             f"[{MUTED}]mode[/]   {self._mode}\n"
-            f"[{MUTED}]cwd[/]    {self._workspace}\n\n"
+            f"[{MUTED}]cwd[/]    {self._workspace.root}\n\n"
             f"[{MUTED}]/help for commands · /model to switch · /exit to quit[/]"
         )
         self._console.print(Panel(body, box=ROUNDED, border_style=BLUE_DEEP, padding=(0, 1)))
@@ -218,8 +257,24 @@ class NoodREPL:
                 return False
             await self._dispatch_command(text)
             return not self._should_exit
-        await self._stream_reply(text)
+        if self._mode == AgentMode.CHAT.value:
+            await self._stream_reply(text)
+        else:
+            await self._run_agent(text)
         return True
+
+    async def _run_agent(self, user_text: str) -> None:
+        self._console.print(f"[{USER}]> {escape(user_text)}[/]")
+        request = self._mention_block(user_text) + user_text
+        mode = AgentMode(self._mode)
+        result = await self._agent.run(self._messages, request, mode, POLICIES[mode])
+        self._console.print(f"[{BLUE}]⏺[/] {escape(result.answer)}")
+        if mode == AgentMode.DND and result.actions:
+            log = "\n".join(f"  - {escape(action)}" for action in result.actions)
+            self._console.print(f"[{MUTED}]retrospective log:[/]\n{log}")
+        self._messages.append({"role": "user", "content": request})
+        self._messages.append({"role": "assistant", "content": result.answer})
+        self.last_reply = result.answer
 
     async def _dispatch_command(self, text: str) -> None:
         body = text[1:]
@@ -235,11 +290,61 @@ class NoodREPL:
         except OllamaError as exc:
             self.write_info(f"[{BLUE}]error[/]: {escape(str(exc))}")
 
+    def _mention_block(self, user_text: str) -> str:
+        """Read any ``@file`` references into a context block (empty if none)."""
+        attachments: list[str] = []
+        for token in user_text.split():
+            if not token.startswith("@") or len(token) == 1:
+                continue
+            relative = token[1:].strip(",.;:!?)('\"[]")
+            if not relative:
+                continue
+            path = self._workspace.root / relative
+            if not path.is_file() or self._workspace.is_excluded(path):
+                self._console.print(f"[{MUTED}]  (skipped @{escape(relative)})[/]")
+                continue
+            try:
+                content = read_file(path)
+            except FileReadError as exc:
+                self._console.print(
+                    f"[{BLUE}]  could not read @{escape(relative)}:[/] {escape(str(exc))}"
+                )
+                continue
+            attachments.append(f"--- {relative} ---\n{content}")
+            self._console.print(f"[{MUTED}]  attached {escape(relative)} ({len(content)} chars)[/]")
+        if not attachments:
+            return ""
+        return "Referenced files:\n" + "\n\n".join(attachments) + "\n\n"
+
+    async def _retrieval_block(self, user_text: str) -> str:
+        """Retrieve relevant workspace code for the query (empty if no index/match)."""
+        if self._store.count() == 0:
+            return ""
+        try:
+            result = await self._retriever.search(user_text, top_k=6)
+        except OllamaError:
+            return ""
+        if not result.seeds:
+            return ""
+        self._console.print(
+            f"[{MUTED}]  ↳ retrieved {len(result.seeds)} symbol(s)"
+            f" (+{len(result.expanded)} related)[/]"
+        )
+        return (
+            "The following are the most relevant symbols retrieved from the user's workspace. "
+            "Answer using ONLY this code. Refer to these exact file paths and identifiers; if a "
+            "method or detail is not shown here, do not invent it — say it is not in the retrieved "
+            "code.\n\n"
+            f"{result.context}\n\n"
+        )
+
     async def _stream_reply(self, user_text: str) -> None:
         self._console.print(f"[{USER}]> {escape(user_text)}[/]")
+        model_input = (await self._retrieval_block(user_text)) + self._mention_block(user_text)
+        model_input += user_text
         self._console.print(f"[{BLUE}]⏺[/] ", end="")
 
-        conversation = [*self._messages, {"role": "user", "content": user_text}]
+        conversation = [*self._messages, {"role": "user", "content": model_input}]
         accumulated = ""
         try:
             async for token in self._client.chat(
@@ -257,7 +362,7 @@ class NoodREPL:
             return
 
         self._console.print()
-        self._messages.append({"role": "user", "content": user_text})
+        self._messages.append({"role": "user", "content": model_input})
         self._messages.append({"role": "assistant", "content": accumulated})
         self.last_reply = accumulated
 
@@ -277,11 +382,12 @@ class NoodREPL:
                 await self._client.aclose()
             return
         self._session = PromptSession(
-            completer=SlashCompleter(self._commands),
+            completer=NoodCompleter(self._commands, self._workspace),
             complete_while_typing=True,
             style=PROMPT_STYLE,
             bottom_toolbar=self._bottom_toolbar,
         )
+        watcher = self._start_watcher()
         try:
             while not self._should_exit:
                 try:
@@ -293,6 +399,20 @@ class NoodREPL:
                 if not await self.handle_line(text):
                     break
         finally:
+            if watcher is not None:
+                watcher.stop()
+            self._store.close()
             self._console.print(f"[{MUTED}]bye[/]")
             if self._own_client:
                 await self._client.aclose()
+
+    def _start_watcher(self) -> IndexWatcher | None:
+        if not self._watch:
+            return None
+        try:
+            watcher = IndexWatcher(self._workspace, self._indexer, asyncio.get_running_loop())
+            watcher.start()
+        except OSError as exc:
+            self._console.print(f"[{MUTED}]  (file watcher unavailable: {escape(str(exc))})[/]")
+            return None
+        return watcher

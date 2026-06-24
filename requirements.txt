@@ -20,6 +20,7 @@ mdit-py-plugins==0.6.1
 mdurl==0.1.2
 mypy==2.1.0
 mypy_extensions==1.1.0
+numpy==2.5.0
 packaging==26.2
 pathspec==1.1.1
 platformdirs==4.10.0
@@ -39,10 +40,13 @@ PyYAML==6.0.3
 requests==2.34.2
 rich==15.0.0
 ruff==0.15.18
+tree-sitter==0.25.2
+tree-sitter-language-pack==1.10.3
 types-psutil==7.2.2.20260518
 types-PyYAML==6.0.12.20260518
 typing-inspection==0.4.2
 typing_extensions==4.15.0
 uc-micro-py==2.0.0
 urllib3==2.7.0
+watchdog==6.0.0
 wcwidth==0.8.1

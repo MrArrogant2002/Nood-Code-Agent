@@ -18,6 +18,12 @@ dependencies = [
     "rich>=13.7",
     "psutil>=5.9",
     "prompt_toolkit>=3.0",
+    "pathspec>=0.12",
+    "charset-normalizer>=3.3",
+    "tree-sitter>=0.21",
+    "tree-sitter-language-pack>=0.2",
+    "watchdog>=4.0",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
@@ -51,14 +57,14 @@ line-length = 100
 target-version = ["py311"]
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 strict = true
 warn_unused_ignores = true
 warn_redundant_casts = true
 files = ["nood"]
 
 [[tool.mypy.overrides]]
-module = "prompt_toolkit.*"
+module = ["prompt_toolkit.*", "tree_sitter_language_pack", "watchdog.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

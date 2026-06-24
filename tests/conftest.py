@@ -42,6 +42,27 @@ async def live_client() -> AsyncIterator[OllamaClient]:
 
 
 @pytest.fixture
+def fixture_codebase(tmp_path: Path) -> Path:
+    """A small Python codebase with known symbols and a cross-symbol reference."""
+    (tmp_path / "auth.py").write_text(
+        "def hash_password(raw):\n"
+        "    return 'h:' + raw\n\n"
+        "def login(user, password):\n"
+        "    return hash_password(password) == user.secret\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "math_utils.py").write_text(
+        "def add(a, b):\n    return a + b\n\n" "def multiply(a, b):\n    return a * b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "ignored.py").write_text(
+        "def should_not_index():\n    return 1\n", encoding="utf-8"
+    )
+    return tmp_path
+
+
+@pytest.fixture
 def temp_repo(tmp_path: Path) -> Path:
     """An initialized, configured git repository in a temp directory."""
 

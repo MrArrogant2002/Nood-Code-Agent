@@ -73,6 +73,18 @@ class AbstractOllamaClient(ABC):
         """Stream assistant content deltas for a chat completion."""
 
     @abstractmethod
+    async def chat_once(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        tools: list[dict[str, Any]] | None = None,
+        keep_alive: str | None = None,
+        options: dict[str, object] | None = None,
+    ) -> dict[str, Any]:
+        """Single non-streaming chat turn; returns the assistant message dict."""
+
+    @abstractmethod
     async def embed(
         self,
         texts: Sequence[str],
@@ -148,6 +160,31 @@ class OllamaClient(AbstractOllamaClient):
         except httpx.HTTPError as exc:
             raise OllamaError(str(exc)) from exc
 
+    async def chat_once(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        tools: list[dict[str, Any]] | None = None,
+        keep_alive: str | None = None,
+        options: dict[str, object] | None = None,
+    ) -> dict[str, Any]:
+        """Single non-streaming ``/api/chat`` turn; returns the assistant message dict."""
+        payload: dict[str, object] = {
+            "model": model,
+            "messages": list(messages),
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+        if options:
+            payload["options"] = options
+        data = await self._post_json("/api/chat", payload)
+        message = data.get("message", {})
+        return message if isinstance(message, dict) else {}
+
     async def embed(
         self,
         texts: Sequence[str],
@@ -199,6 +236,7 @@ class FakeOllamaClient(AbstractOllamaClient):
         loaded: list[LoadedModel] | None = None,
         chat_tokens: list[str] | None = None,
         chat_delay: float = 0.0,
+        responses: list[dict[str, Any]] | None = None,
     ) -> None:
         self._models = models or [
             ModelInfo(name="qwen3:1.7b", size=1_400_000_000),
@@ -207,6 +245,7 @@ class FakeOllamaClient(AbstractOllamaClient):
         self._loaded = loaded or []
         self._chat_tokens = chat_tokens or ["Hello", ", ", "world", "!"]
         self._chat_delay = chat_delay
+        self._responses = list(responses or [])
 
     async def list_models(self) -> list[ModelInfo]:
         return list(self._models)
@@ -226,6 +265,19 @@ class FakeOllamaClient(AbstractOllamaClient):
             if self._chat_delay:
                 await asyncio.sleep(self._chat_delay)
             yield token
+
+    async def chat_once(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        tools: list[dict[str, Any]] | None = None,
+        keep_alive: str | None = None,
+        options: dict[str, object] | None = None,
+    ) -> dict[str, Any]:
+        if self._responses:
+            return self._responses.pop(0)
+        return {"role": "assistant", "content": "done"}
 
     async def embed(
         self,

@@ -130,6 +130,9 @@ def _launch_tui(settings: Settings) -> int:
         context_limit=settings.context_limit,
         workspace=settings.workspace_path,
         own_client=True,
+        embed_model=settings.embed_model,
+        index_db=settings.workspace_path / ".nood" / "index.db",
+        watch=True,
     )
     asyncio.run(repl.run())
     return 0

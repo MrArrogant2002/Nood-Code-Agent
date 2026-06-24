@@ -153,8 +153,249 @@ reply streams; Ctrl-C interrupts it; `/` commands + `/model` picker work; `/exit
 
 ---
 
-## Phase 2 — File reading & workspace isolation ⏳ (not started)
+## Phase 2 — File reading & workspace isolation ✅ (gate green)
 
-Awaiting your sign-off on Phase 1. Will deliver: `read_file`/`list_files`, `.gitignore`-aware
-workspace exclusion, and `@`-mention file picker. Gate: reads files into context; excluded paths
-(`node_modules`, `.git`, gitignored) never appear.
+**Goal:** the agent can read files and reference them with `@`-mentions; indexing/access respects
+`.gitignore` and hard exclusions.
+
+### What was built
+| Area | Files |
+|---|---|
+| Workspace isolation | [nood/memory/workspace.py](nood/memory/workspace.py) — `Workspace`: `is_excluded()` honors `.gitignore` (via `GitIgnoreSpec`) **plus** hard excludes (`.git`, `node_modules`, venvs, caches, …); `list_files()` walks the tree, prunes excluded dirs, returns relative paths (cached). |
+| Encoding-aware reader | [nood/ops/fs_read.py](nood/ops/fs_read.py) — `read_file()` detects encoding (UTF-8/UTF-16 via `charset-normalizer`), refuses binaries (NUL without a text BOM), truncates to a byte cap; typed `FileReadError` / `BinaryFileError`. |
+| `@`-mention completer | [nood/tui/completion.py](nood/tui/completion.py) — `NoodCompleter`: one completer for both `/commands` (line start) and **`@file`** mentions (anywhere); never lists excluded paths. |
+| REPL integration | [nood/tui/app.py](nood/tui/app.py) — `@file` references in a chat message are read and **prepended to the model context** ("attached … N chars"); excluded/unreadable ones are skipped with a note. New `/files [filter]` command. |
+| Tests | [tests/test_workspace.py](tests/test_workspace.py), [tests/test_fs_read.py](tests/test_fs_read.py), additions in [tests/test_tui.py](tests/test_tui.py). |
+
+### Gate result (as run by me)
+| Check | Result |
+|---|---|
+| `ruff` / `black` / `mypy --strict` | ✅ clean (20 files) |
+| `pytest` | ✅ **38 passed** (36 unit + 2 live) |
+| Excluded paths never read/listed | ✅ `test_is_excluded`, `test_list_files_skips_excluded`, `test_mention_excluded_is_skipped` |
+| `read_file` UTF-8/UTF-16 + failure paths | ✅ `test_reads_utf8/utf16`, `test_missing_file_raises`, `test_binary_file_raises` |
+| `@`-mention reads file into context | ✅ `test_mention_attaches_file_content` |
+| Completer lists commands + non-excluded files | ✅ `test_completer_offers_commands_and_files` |
+| Deps pinned | ✅ `requirements.txt` (pathspec, charset-normalizer) |
+
+### Design notes
+- **Isolation is two-layered:** hard-excluded dir names (always) + `.gitignore` patterns. `is_excluded`
+  also rejects anything resolving outside the workspace root.
+- **`@`-mentions** are expanded at send time: the file body is prepended to *this turn's* user message
+  (and kept in history). Real context-budgeting/trimming of large attachments arrives in Phase 6.
+- **Binary detection** keys off NUL bytes *except* when a UTF text BOM is present, so UTF-16 files
+  (which contain NULs) are still read correctly.
+
+### ✅ What YOU should test
+With Ollama running, in Windows Terminal/PowerShell (or `winpty nood` in Git Bash):
+
+```powershell
+nood
+#   - type "@" → a file dropdown appears; confirm node_modules/.git/gitignored files are NOT listed
+#   - "summarize @README.md"  → see "attached README.md (… chars)", then a grounded answer
+#   - "/files"        → lists workspace files (excludes .git/node_modules/.gitignore)
+#   - "/files .py"    → filters to Python files
+#   - try "@node_modules/<x>"  → shows "(skipped …)" and does NOT attach it
+
+.\.venv\Scripts\python.exe -m pytest -q             # expect 38 passed
+```
+
+**Pass criteria:** `@`-mention reads a chosen file into the reply context; the `@`/`/files` listings
+never include excluded paths; 38 tests pass; gates clean.
+
+---
+
+## Phase 3 — Reversible edits + file manipulation ✅ (gate green)
+
+**Goal:** mutate files safely and reversibly, with deletion gated behind confirmation.
+
+> **Plan deviation (intentional):** the plan specified a git hidden-branch model for undo. For
+> *interactive* single ops that switches your git branch and blocks on a dirty tree (your project
+> repo is dirty), so Phase 3 uses **byte-exact in-memory snapshots** instead — same `/undo`
+> guarantee, no branch surprises, works in any dir, no new deps. The git hidden-branch model is
+> moved to **Phase 5**, where the autonomous agent makes multi-step edits that benefit from it.
+
+### What was built
+| Area | Files |
+|---|---|
+| FS primitives | [nood/ops/fs_write.py](nood/ops/fs_write.py) — `write_file`, `copy_file`, `move_file`, `delete_file(confirm=)`; typed `FileOpError`; deletion **requires** `confirm=True`; directory deletes refused. |
+| Reversible editor | [nood/ops/editor.py](nood/ops/editor.py) — `SafeEditor`: snapshots each file's bytes before mutating; `undo()` restores **byte-for-byte** (recreates deleted, removes new); exposes `git_backed`. |
+| Commands | [nood/tui/commands.py](nood/tui/commands.py) — `/mv`, `/cp`, `/rm` (asks y/N), `/undo`. |
+| REPL | [nood/tui/app.py](nood/tui/app.py) — `editor` property + async `confirm()` (y/N prompt). |
+| Tests | [tests/test_fs_write.py](tests/test_fs_write.py), [tests/test_editor.py](tests/test_editor.py), additions in [tests/test_tui.py](tests/test_tui.py). |
+
+### Gate result (as run by me)
+| Check | Result |
+|---|---|
+| `ruff` / `black` / `mypy --strict` | ✅ clean (22 files) |
+| `pytest` | ✅ **57 passed** (55 unit + 2 live) |
+| Undo restores byte-for-byte | ✅ `test_write_existing_then_undo_restores_bytes`, `test_delete_then_undo_restores`, `test_mv_then_undo` |
+| Delete gated by confirmation | ✅ `test_delete_requires_confirmation`, `test_rm_without_confirmation_cancels` |
+| Confirmed delete via real run loop | ✅ `test_rm_confirmed_via_run_loop` (pipe sends "y") |
+
+### Design notes
+- **Snapshot journal:** every mutating op records the affected files' prior bytes (or "absent");
+  `/undo` reverts the whole nood edit session in one step.
+- **Confirmation** lives at the command layer (`app.confirm`) *and* is enforced in `delete_file`
+  (`confirm=True`), so the dangerous op is double-gated and unit-testable without UI.
+- Files only (dirs refused) so undo is always exact; recursive/dir ops can come later.
+
+### ✅ What YOU should test
+With Ollama running, in Windows Terminal/PowerShell (or `winpty nood`):
+
+```powershell
+nood
+#   - "/cp README.md copy.md"     → "copied …"
+#   - "/mv copy.md renamed.md"    → "moved …"
+#   - "/rm renamed.md"            → asks "delete renamed.md? [y/N]"; press y
+#   - "/undo"                     → restores everything you just changed (check the files)
+#   - "/undo" again               → "nothing to undo"
+
+.\.venv\Scripts\python.exe -m pytest -q             # expect 57 passed
+```
+
+**Pass criteria:** `/mv`,`/cp`,`/rm` work; `/rm` asks before deleting; `/undo` restores byte-for-byte;
+57 tests pass; gates clean.
+
+---
+
+## Phase 4 — Retrieval engine (the GraphRAG replacement) ✅ (gate green)
+
+**Goal:** fresh, incremental, hybrid retrieval that returns *minimized* relevant code — replacing
+the blueprint's slow, stale LLM-GraphRAG with deterministic tree-sitter + lexical + vector.
+
+### What was built
+| Area | Files |
+|---|---|
+| Symbol extraction | [nood/memory/index/symbols.py](nood/memory/index/symbols.py) — tree-sitter (language-pack) → functions/classes/methods with line ranges, full code, and a **skeleton** (signature, no body). Python/JS/TS/Go/Rust/Java/C/C++/Ruby/C#. |
+| Index store | [nood/memory/index/store.py](nood/memory/index/store.py) — SQLite: `symbols` + **FTS5** lexical + embedding blobs + per-file content hash; `replace_file` swaps one file's rows transactionally. |
+| Incremental indexer | [nood/memory/indexer.py](nood/memory/indexer.py) — `index_all`/`index_file`; **skips unchanged files by SHA**; embeds `name+skeleton` via `nomic-embed-text` (lexical-only fallback if embedding fails). |
+| Hybrid retriever | [nood/memory/retrieve.py](nood/memory/retrieve.py) — lexical ∥ vector(cosine) → **RRF** fusion → top-k seeds → **1-hop structural expansion** (referenced symbols) → skeletonize + **char-budget** truncation. |
+| Live re-index | [nood/memory/watch.py](nood/memory/watch.py) — watchdog re-indexes only the changed file on save. |
+| REPL | [nood/tui/app.py](nood/tui/app.py) — `/index`, `/search <q>`; chat **auto-retrieves** workspace code once indexed (codebase-aware answers). |
+| Tests | [tests/test_symbols.py](tests/test_symbols.py), [tests/test_retrieval.py](tests/test_retrieval.py), + REPL/`fixture_codebase`. |
+
+### Gate result (as run by me)
+| Check | Result |
+|---|---|
+| `ruff` / `black` / `mypy --strict` | ✅ clean (28 files) |
+| `pytest` | ✅ **69 passed** (66 unit + 3 live) |
+| Class skeleton lists real method names | ✅ `test_class_skeleton_lists_method_signatures` |
+| Relevant symbol in top-k | ✅ `test_lexical_search_finds_symbol`, live `test_live_vector_search` |
+| Structural expansion pulls referenced def | ✅ `test_structural_expansion_pulls_referenced_def` |
+| Incremental: only changed file re-indexed | ✅ `test_incremental_reindex_only_touches_changed_file` |
+| Skeleton drops body / budget respected | ✅ `test_skeleton_drops_body_keeps_signature`, `test_context_respects_budget` |
+| Excluded paths never indexed | ✅ `test_index_all_skips_excluded` |
+| Deps pinned | ✅ tree-sitter, language-pack, watchdog, numpy |
+
+### Design notes
+- **No LLM in the index path** — tree-sitter (deterministic) extracts structure; the LLM only embeds
+  and answers. Re-indexing one file is O(that file), keyed by content hash → never stale.
+- **Vector search** is numpy brute-force cosine over stored float32 embeddings (no native sqlite-vss
+  extension → Windows-friendly). Fine for small/medium repos; an ANN index is a later optimization.
+- **RRF** fuses lexical + vector ranks; **structural expansion** recovers GraphRAG's value (related
+  defs) cheaply and always-fresh; **skeleton + budget** keep the model's context small.
+- The language-pack's runtime node API (methods, not the canonical stubs) is handled by treating
+  nodes as `Any` in `symbols.py`.
+- **Anti-hallucination grounding (added after live testing):** the `qwen2.5-coder:7b` model was
+  inventing fake APIs (e.g. `Store.get_conversation`) when summarizing retrieved code. Two fixes:
+  (1) the system prompt + retrieval preamble now instruct "answer ONLY from the provided code, cite
+  real identifiers, never invent — say so if it's not present"; (2) **class skeletons now list their
+  member method signatures**, so a retrieved class grounds the model on real method names instead of
+  inviting invention. Verified live: asked to list `IndexStore`'s methods, the model returned the
+  exact 12 real methods with zero hallucination.
+
+### ✅ What YOU should test
+With Ollama running (needs `nomic-embed-text` — `ollama pull nomic-embed-text` if missing):
+
+```powershell
+nood
+#   - "/index"                          → "indexed N symbols …"
+#   - "/search retrieve"                → ranked symbols (name, file:line) + related
+#   - "where is the Ollama client defined?"  → answer cites real files (auto-retrieval kicks in)
+#   - edit a .py file in another editor, save, then "/search <new symbol>"  → it's already there
+
+#   - "tell me about the memory system"  → answer cites real classes/methods, not invented ones
+
+.\.venv\Scripts\python.exe -m pytest -q             # expect 69 passed
+```
+
+**Pass criteria:** `/index` builds the index; `/search` returns relevant symbols + related defs;
+chat becomes codebase-aware after indexing; edits re-index incrementally; answers stay grounded in
+real code (no invented APIs); 69 tests pass; gates clean.
+
+---
+
+## Phase 5 — Agent: tool-calling + agent modes ✅ (gate green)
+
+**Goal:** nood actually *acts* — type a request and it reads/searches/edits files itself, gated by
+an agent mode. (This is the phase that makes "create a file" work.)
+
+> **Plan deviations (both justified by evidence):**
+> 1. **No LangGraph.** A probe showed `qwen2.5-coder` emits tool calls as **JSON-in-content**, not
+>    native Ollama `tool_calls` — which LangGraph's `create_react_agent` depends on. A custom
+>    structured-output loop is more reliable for this local model and needs no heavy deps.
+> 2. **No separate `qwen3:1.7b` router.** The 7B coder is the agent/router (it emits the tool
+>    calls), per objection 2.4 ("7B + structured output beats a fragile tiny router"). No new deps.
+
+### What was built
+| Area | Files |
+|---|---|
+| Tools | [nood/agent/tools.py](nood/agent/tools.py) — `list_files`, `read_file`, `search_code` (read-only) + `write_file`, `edit_file`, `delete_file` (mutating, **undoable** via `SafeEditor`, **path-jailed** to the workspace). |
+| Modes | [nood/agent/modes.py](nood/agent/modes.py) — `chat` / `plan` (read-only) / `ask` (confirm each edit) / `auto` (auto-apply) / `dnd` (autonomous + retrospective log) with per-mode permission policy. |
+| Agent loop | [nood/agent/agent.py](nood/agent/agent.py) — `parse_tool_call` (native `tool_calls` **or** JSON-in-content, code-fence tolerant) → gate by mode → execute → feed result back → loop to a step cap. |
+| Client | [nood/llm/ollama_client.py](nood/llm/ollama_client.py) — `chat_once` (non-streaming, tools); scriptable `responses` on the fake for deterministic loop tests. |
+| REPL | [nood/tui/app.py](nood/tui/app.py) — non-`chat` modes route through the agent; `/mode` switches; tool actions print live; DND prints a retrospective log. |
+| Tests | [tests/test_agent.py](tests/test_agent.py) (+ updated mode test). |
+
+### Gate result (as run by me)
+| Check | Result |
+|---|---|
+| `ruff` / `black` / `mypy --strict` | ✅ clean (32 files) |
+| `pytest` | ✅ **82 passed** (78 unit + 4 live) |
+| Auto mode creates a file (real model) | ✅ live `test_live_agent_creates_file` + manual demo (made `hello.py`) |
+| Plan mode refuses writes | ✅ `test_plan_mode_refuses_write` |
+| Ask mode honors decline | ✅ `test_ask_mode_declined_does_not_write` |
+| Tool-call parsing (native / JSON / fenced) | ✅ `test_parse_*` |
+| Path-jail blocks `../escape` | ✅ `test_path_jail_blocks_escape` |
+| Step-limit terminates loops | ✅ `test_max_steps_terminates` |
+
+### Design notes
+- **Structured-output tool calling:** the model replies with `{"name","arguments"}`; we parse from
+  either native `tool_calls` or the content JSON (fence-tolerant), execute, and append the result as
+  a `tool` message — looping until it answers in prose or hits the step cap.
+- **Mutations are double-safe:** routed through `SafeEditor` (so `/undo` reverts the agent's whole
+  session) and **jailed** to the workspace root (`../` escapes refused).
+- **Modes are a permission policy**, not separate code paths: `plan` hides mutating tools entirely;
+  `ask` calls the REPL's `confirm()`; `auto` applies; `dnd` applies silently + logs.
+- The git hidden-branch model (deferred from Phase 3) can layer under `SafeEditor` later; snapshot
+  undo already makes agent edits reversible.
+- **Robustness fixes (from live testing on a `requirements.txt` edit task):** the 7B exposed several
+  real bugs, now fixed + tested: (1) it would *narrate* "I edited the file" without calling a tool →
+  the system prompt now forbids claiming a change without an actual tool call; (2) it copied the `@`
+  from a mention into the path arg (`@requirements.txt`) → tool paths are normalized (strip `@`,
+  quotes); (3) `@file,` with trailing punctuation wasn't recognized → mentions strip trailing
+  punctuation, and `@mentions` now work in agent mode; (4) "delete the **line**" made it call
+  `delete_file` (whole file!) → tool descriptions + prompt steer line-removal to `edit_file`;
+  (5) a repeat-call guard stops it from burning all steps re-issuing the same failing call.
+  **Caveat:** with a *vague* request the 7B may still misidentify the target; an explicit instruction
+  ("remove the line containing X") works reliably — verified live.
+
+### ✅ What YOU should test
+With Ollama running, in Windows Terminal/PowerShell (or `winpty nood`):
+
+```powershell
+nood
+/mode auto
+create a file hello.py with a function that prints hello world   → it writes the file
+/undo                                                            → reverts the agent's change
+/mode plan
+add error handling to @hello.py                                 → describes a plan, writes nothing
+/mode ask
+rename greet to main in hello.py                                → asks before each edit
+
+.\.venv\Scripts\python.exe -m pytest -q             # expect 80 passed
+```
+
+**Pass criteria:** in `auto`/`ask`/`dnd` the agent reads/edits files to fulfill requests; `plan`
+never writes; `/undo` reverts agent edits; path escapes are blocked; 80 tests pass; gates clean.
